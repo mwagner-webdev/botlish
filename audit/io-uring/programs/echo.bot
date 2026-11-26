@@ -1,0 +1,131 @@
+# echo.bot -- a TCP echo server on io_uring completion operations
+# (audit/io-uring): an acceptor task (accept operations) and one task per
+# connection. The clients are the fixture's threads, which verify every
+# echoed byte.
+#
+#   echo.bot CONNS MESSAGES SIZE MODE
+#
+# MODE 0 (sequential): recv, wait, send, wait -- two waits a message.
+# MODE 1 (pipelined): each echo's send and the next recv are queued together
+# and submitted by ONE io_uring_enter, which also waits -- one wait a
+# message.
+import fxn
+import params
+import std::abi::bytes
+import std::event_loop
+import std::mutable_vector
+import tally
+import ulog
+import uring
+import type std::event_loop::Delivery
+import type std::event_loop::Wake
+
+# tally cells
+c_echoes = 0
+c_bytes = 1
+c_conns = 2
+
+nomethod fn sequential(fd: int, size: uring::Capacity, reg: std::event_loop::Reg, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    loop:
+        got = uring::recv_wait(fd, size, reg)
+        if got.result <= 0:
+            break
+        sent = uring::send_wait(fd, got.data, reg)
+        if sent < 0:
+            break
+        tally::add(c_echoes, 1)
+        tally::add(c_bytes, sent)
+    0
+
+nomethod fn pipelined(fd: int, size: uring::Capacity, reg: std::event_loop::Reg, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, IndexNotFound:
+    first = uring::recv_wait(fd, size, reg)
+    if first.result <= 0:
+        return first.result
+    held = std::mutable_vector::from_list([first.data])
+    loop:
+        # Both queued in memory; the scheduler's next wait submits them.
+        s = uring::send(fd, held.at(0), reg)
+        r = uring::recv(fd, size, reg)
+        e1 = std::event_loop::wait(reg)
+        e2 = std::event_loop::wait(reg)
+        if e1.reason != Wake::Event or e2.reason != Wake::Event:
+            break
+        uring::settle(s)
+        got = uring::take(r)
+        tally::add(c_echoes, 1)
+        if got.result <= 0:
+            break
+        held.swap(0, got.data)
+    0
+
+nomethod fn conn(fd: int, size: uring::Capacity, mode: int, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, IndexNotFound:
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    if mode == 1:
+        pipelined(fd, size, reg)
+    else:
+        sequential(fd, size, reg)
+    uring::close_wait(fd, reg)
+    tally::add(c_conns, 1)
+    std::event_loop::revoke(reg)
+    0
+
+nomethod fn acceptor(lfd: int, conns: int, size: uring::Capacity, mode: int, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, IndexNotFound:
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    loop i from 0 to conns:
+        fd = uring::accept_wait(lfd, reg)
+        if fd < 0:
+            ulog::say("accept failed ", fd)
+            break
+        fxn::nodelay(fd)
+        coroutine {step, first} = conn(fd, size, mode)
+        std::event_loop::adopt(step, first)
+    std::event_loop::revoke(reg)
+    0
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops, t: tally::Tally) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered, IndexNotFound:
+    conns = params::arg(1, 4)
+    messages = params::arg(2, 100)
+    size = params::arg(3, 64)
+    mode = params::arg(4, 0)
+    ulog::say("status ", uring::status())
+    ulog::say2("setup flags ", uring::info(0), " cq entries ", uring::info(3))
+    lfd = fxn::listen(false)
+    coroutine {step, first} = acceptor(lfd, conns, uring::capacity(size), mode)
+    std::event_loop::adopt(step, first)
+    wall = fxn::now_us()
+    cpu = fxn::thread_cpu_us()
+    sys = fxn::thread_sys_us()
+    fxn::clients(fxn::port(lfd), conns, messages, size, 0, 0)
+    std::event_loop::run()
+    cpu_used = fxn::thread_cpu_us() - cpu
+    sys_used = fxn::thread_sys_us() - sys
+    wall_used = fxn::now_us() - wall
+    fxn::join()
+    s = uring::stats()
+    ulog::say2("replies ", fxn::replies(), " client errors ", fxn::failures())
+    ulog::say2("echoes ", tally::get(c_echoes), " connections ", tally::get(c_conns))
+    ulog::say2("wall us ", wall_used, " loop cpu us ", cpu_used)
+    ulog::say("loop kernel us ", sys_used)
+    ulog::say2("syscalls ", s.enters, " sqes ", s.sqes)
+    ulog::say2("sleeps ", s.sleeps, " polls ", s.poll_syscalls)
+    ulog::say2("polls skipped ", s.polls_skipped, " sq flushes ", s.sq_flushes)
+    ulog::say2("bytes in ", s.bytes_in, " bytes out ", s.bytes_out)
+    ulog::say2("turns ", std::event_loop::turn_number(), " inflight max ", s.inflight_max)
+    ulog::say2("overflow ", uring::info(4), " dropped ", s.dropped)
+    fxn::close(lfd)
+    ulog::say2("inflight ", uring::inflight(), " leaked at close ", uring::close())
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+with context tally::create()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]
+    on IndexNotFound:
+        ["IndexNotFound"]

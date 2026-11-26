@@ -1,0 +1,190 @@
+# echo-epoll.bot -- echo.bot's server on the production epoll driver
+# (packages/event_loop_linux) and the standard library's raw read and write
+# (std::linux: one syscall each): the readiness model the census compares
+# io_uring with. Same clients, same messages, same scheduler.
+#
+#   echo-epoll.bot CONNS MESSAGES SIZE
+#
+# Per message a connection costs four syscalls: the wait (epoll_pwait2,
+# shared by the connections ready in the same turn), read, write and the
+# watch's re-arming (epoll_ctl: the driver's watches are one-shot).
+direct module
+
+import event_loop_linux
+import fxn
+import params
+import std::abi
+import std::abi::bytes
+import std::event_loop
+import std::linux
+import std::mutable_array
+import tally
+import ulog
+import type std::event_loop::Delivery
+import type std::event_loop::Wake
+
+# tally cells
+c_echoes = 0
+c_bytes = 1
+c_conns = 2
+c_reads = 3
+c_writes = 4
+c_rearms = 5
+c_again = 6
+
+type Size = Int in 1..1048576
+
+fn size_of(n: int) -> Size:
+    if n < 1:
+        1
+    elif n > 1048576:
+        1048576
+    else:
+        n
+
+type Descriptor = Int in 0..2147483647
+
+fn descriptor(fd: int) -> Descriptor:
+    if fd < 0:
+        0
+    elif fd > 2147483647:
+        2147483647
+    else:
+        fd
+
+# The first COUNT bytes of DATA.
+fn prefix(data: std::abi::bytes::MutableBytes, count: int) -> std::abi::bytes::Bytes errors UpperOverrun, std::abi::AbiIntegerAboveRange, std::abi::AbiIntegerBelowRange:
+    data.freeze_prefix(std::abi::usize(count))
+
+# Write all of DATA to FD (a non-blocking socket): the bytes written, or the
+# first -errno. A full socket buffer yields to the loop and tries again.
+nomethod fn write_all(fd: Descriptor, data: std::abi::bytes::Bytes, context ev: std::event_loop::Loop, t: tally::Tally) -> int errors LowerUnderrun, UpperOverrun:
+    total = std::abi::bytes::length(data).value
+    written = std::mutable_array::create(1, 0)
+    loop:
+        done = written.at(0):
+            on IndexNotFound:
+                total
+        if done >= total:
+            break
+        tally::add(c_writes, 1)
+        w = std::abi::I32 {value: fd}.write(data.slice(done, total))
+        if w == -11:
+            tally::add(c_again, 1)
+            std::event_loop::yield_now()
+            continue
+        if w < 0:
+            return w
+        written.set(0, done + w):
+            on IndexNotFound:
+                unit
+    total
+
+nomethod fn conn(fd: Descriptor, size: Size, context ev: std::event_loop::Loop, n: event_loop_linux::Native, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, IndexNotFound:
+    src = std::event_loop::source(Delivery::Coalesce, 1, :keep_alive)
+    w = event_loop_linux::watch(fd, event_loop_linux::Interest::Readable, src)
+    loop:
+        e = std::event_loop::wait(src)
+        if e.reason != Wake::Event:
+            break
+        tally::add(c_reads, 1)
+        r = std::abi::I32 {value: fd}.read(std::abi::bytes::zeroed(std::abi::Usize {value: size}))
+        if r.result == 0:
+            break
+        if r.result < 0 and r.result != -11:
+            break
+        if r.result > 0:
+            data = r.data.prefix(r.result):
+                on UpperOverrun:
+                    break
+                on std::abi::AbiIntegerAboveRange:
+                    break
+                on std::abi::AbiIntegerBelowRange:
+                    break
+            sent = write_all(fd, data):
+                on LowerUnderrun:
+                    -1
+                on UpperOverrun:
+                    -1
+            if sent < 0:
+                break
+            tally::add(c_echoes, 1)
+            tally::add(c_bytes, sent)
+        tally::add(c_rearms, 1)
+        event_loop_linux::rearm(w)
+    event_loop_linux::unwatch(w)
+    fxn::close(fd)
+    tally::add(c_conns, 1)
+    std::event_loop::revoke(src)
+    0
+
+nomethod fn acceptor(lfd: int, conns: int, size: Size, context ev: std::event_loop::Loop, n: event_loop_linux::Native, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, IndexNotFound:
+    ready = std::event_loop::source(Delivery::Coalesce, 1, :keep_alive)
+    w = event_loop_linux::watch(lfd, event_loop_linux::Interest::Readable, ready)
+    accepted = std::mutable_array::create(1, 0)
+    loop:
+        if accepted.at(0) >= conns:
+            break
+        e = std::event_loop::wait(ready)
+        if e.reason != Wake::Event:
+            break
+        loop:
+            fd = fxn::accept_nb(lfd)
+            if fd < 0:
+                break
+            accepted.set(0, accepted.at(0) + 1)
+            coroutine {step, first} = conn(descriptor(fd), size)
+            std::event_loop::adopt(step, first)
+        event_loop_linux::rearm(w)
+    event_loop_linux::unwatch(w)
+    std::event_loop::revoke(ready)
+    0
+
+fn main(context ev: std::event_loop::Loop, d: event_loop_linux::Linux, n: event_loop_linux::Native, t: tally::Tally) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered, IndexNotFound:
+    conns = params::arg(1, 4)
+    messages = params::arg(2, 100)
+    size = params::arg(3, 64)
+    ulog::say("status ", event_loop_linux::status())
+    lfd = fxn::listen(true)
+    coroutine {step, first} = acceptor(lfd, conns, size_of(size))
+    std::event_loop::adopt(step, first)
+    wall = fxn::now_us()
+    cpu = fxn::thread_cpu_us()
+    sys = fxn::thread_sys_us()
+    fxn::clients(fxn::port(lfd), conns, messages, size, 0, 0)
+    std::event_loop::run()
+    cpu_used = fxn::thread_cpu_us() - cpu
+    sys_used = fxn::thread_sys_us() - sys
+    wall_used = fxn::now_us() - wall
+    fxn::join()
+    s = event_loop_linux::stats()
+    waits = s.sleeps + s.poll_syscalls
+    # The watches' first arming (epoll_ctl ADD) and removal (DEL): two a
+    # connection, and the listener's.
+    ctl = tally::get(c_rearms) + 2 * tally::get(c_conns) + 2
+    ulog::say2("replies ", fxn::replies(), " client errors ", fxn::failures())
+    ulog::say2("echoes ", tally::get(c_echoes), " connections ", tally::get(c_conns))
+    ulog::say2("wall us ", wall_used, " loop cpu us ", cpu_used)
+    ulog::say("loop kernel us ", sys_used)
+    ulog::say2("syscalls ", waits + tally::get(c_reads) + tally::get(c_writes) + ctl + s.wakeups, " waits ", waits)
+    ulog::say2("reads ", tally::get(c_reads), " writes ", tally::get(c_writes))
+    ulog::say2("epoll_ctl ", ctl, " eagain ", tally::get(c_again))
+    ulog::say2("sleeps ", s.sleeps, " polls ", s.poll_syscalls)
+    ulog::say2("turns ", std::event_loop::turn_number(), " polls skipped ", s.polls_skipped)
+    fxn::close(lfd)
+    event_loop_linux::close()
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context event_loop_linux::create()
+with context event_loop_linux::native()
+with context tally::create()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]
+    on IndexNotFound:
+        ["IndexNotFound"]

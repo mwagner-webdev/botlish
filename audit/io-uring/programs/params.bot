@@ -1,0 +1,16 @@
+# params.bot -- a scenario program's numeric arguments: argument I (1 is the
+# first after the program's name) as an Int, FALLBACK when it is absent or
+# no canonical Int.
+import std::int
+import std::list
+
+nomethod fn arg(i: int, fallback: int) -> int:
+    args = argv():
+        on InvalidArgumentEncoding:
+            []
+    text = args.at(i):
+        on IndexNotFound:
+            return fallback
+    std::int::from_string(text):
+        on InvalidIntegerText:
+            fallback

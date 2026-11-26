@@ -1,0 +1,332 @@
+# pure.bot -- an io_uring driven from Botlish alone (audit/io-uring;
+# IO-URING-VIABILITY-CENSUS-MILESTONE-1.md, "The ring in Botlish"): no C of
+# ours. The kernel's rings are native memory this program maps with libc's
+# mmap and reads and writes through layouts (native views and edits); the
+# two syscalls go through libc's syscall(2) wrapper; an operation's buffer
+# is libc's calloc memory, filled and emptied with libc's bcopy.
+#
+#   pure.bot NOPS
+#
+# A probe of what the language can express, not a driver: a ring of 8
+# entries whose layout (the offsets the kernel reports in io_uring_params)
+# is written out below and CHECKED against the kernel's answer before
+# anything is mapped -- a layout has constant offsets, the kernel's are
+# data. Completions are waited for one syscall at a time.
+#
+# Why plain loads and stores are enough here: the ring is set up
+# DEFER_TASKRUN | SINGLE_ISSUER, so the kernel writes the completion queue
+# only while this thread is inside io_uring_enter, and reads the submission
+# queue only there. A ring shared with kernel threads (SQPOLL, io-wq
+# without DEFER_TASKRUN) needs acquire and release accesses, which a native
+# edit does not promise.
+import std::abi
+import std::abi::bytes
+import std::binary
+import std::binary::native
+import std::byte
+import std::ffi::c
+import std::int
+import std::list
+import std::mutable_array
+import std::mutable_vector
+import std::str
+
+extern c fn c_syscall named "syscall"(number: std::ffi::c::Long, variadic) -> std::ffi::c::Long
+extern c fn c_mmap named "mmap"(addr: std::ffi::c::Ptr[std::ffi::c::Void], length: std::ffi::c::ULong, prot: std::ffi::c::Int, flags: std::ffi::c::Int, fd: std::ffi::c::Int, offset: std::ffi::c::Long) -> std::ffi::c::Ptr[std::ffi::c::Void]
+extern c fn c_munmap named "munmap"(addr: std::ffi::c::Ptr[std::ffi::c::Void], length: std::ffi::c::ULong) -> std::ffi::c::Int
+extern c fn c_calloc named "calloc"(count: std::ffi::c::ULong, size: std::ffi::c::ULong) -> std::ffi::c::Ptr[std::ffi::c::Void]
+extern c fn c_free named "free"(memory: std::ffi::c::Ptr[std::ffi::c::Void]) -> unit
+extern c fn c_close named "close"(fd: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn c_clock named "clock"() -> std::ffi::c::Long
+extern c fn c_unlink named "unlink"(path: std::ffi::c::Ptr[std::ffi::c::Char] read noescape) -> std::ffi::c::Int
+# void bcopy(const void *src, void *dest, size_t n), declared once per
+# direction: Botlish bytes into native memory, native memory out.
+extern c fn copy_in named "bcopy"(src: std::ffi::c::Ptr[std::ffi::c::Void] read noescape, dest: std::ffi::c::Ptr[std::ffi::c::Void], n: std::ffi::c::ULong) -> unit
+extern c fn copy_out named "bcopy"(src: std::ffi::c::Ptr[std::ffi::c::Void], dest: std::ffi::c::Ptr[std::ffi::c::Void] write noescape, n: std::ffi::c::ULong) -> unit
+
+# struct io_uring_params (120 bytes): what this probe sets and reads.
+layout Params:
+    size 120
+    align 8
+    field sq_entries: std::ffi::c::UInt at 0
+    field cq_entries: std::ffi::c::UInt at 4
+    field flags: std::ffi::c::UInt at 8
+    field features: std::ffi::c::UInt at 20
+    field sq_head: std::ffi::c::UInt at 40
+    field sq_tail: std::ffi::c::UInt at 44
+    field sq_mask: std::ffi::c::UInt at 48
+    field sq_flags: std::ffi::c::UInt at 56
+    field sq_array: std::ffi::c::UInt at 64
+    field cq_head: std::ffi::c::UInt at 80
+    field cq_tail: std::ffi::c::UInt at 84
+    field cq_mask: std::ffi::c::UInt at 88
+    field cq_cqes: std::ffi::c::UInt at 100
+
+layout Cqe:
+    size 16
+    align 8
+    field user_data: std::ffi::c::ULongLong at 0
+    field res: std::ffi::c::Int at 8
+    field flags: std::ffi::c::UInt at 12
+
+# struct io_uring_sqe (64 bytes): the fields the probe's operations use. The
+# rest stays zero: the kernel maps the array zeroed and nothing writes it.
+layout Sqe:
+    size 64
+    align 8
+    field opcode: std::ffi::c::UChar at 0
+    field fd: std::ffi::c::Int at 4
+    field off: std::ffi::c::ULongLong at 8
+    field addr: std::ffi::c::Ptr[std::ffi::c::Void] at 16
+    field len: std::ffi::c::UInt at 24
+    field op_flags: std::ffi::c::UInt at 28
+    field user_data: std::ffi::c::ULongLong at 32
+
+# The shared ring of 8 submission and 16 completion entries, as Linux 6.x
+# lays it out (checked against Params in `open`).
+layout Rings:
+    size 352
+    align 8
+    field sq_head: std::ffi::c::UInt at 0
+    field sq_tail: std::ffi::c::UInt at 4
+    field cq_head: std::ffi::c::UInt at 8
+    field cq_tail: std::ffi::c::UInt at 12
+    field cqes: array 16 of Cqe at 64
+    field sq_array: array 8 of std::ffi::c::UInt at 320
+
+layout Sqes:
+    size 512
+    align 8
+    field entries: array 8 of Sqe at 0
+
+# One 4096-byte buffer of native memory.
+layout Buffer:
+    size 4096
+    align 1
+    field bytes: array 4096 of std::ffi::c::UChar at 0
+
+# The mapped ring: its descriptor and its memory.
+struct Mapped:
+    fd: std::ffi::c::Int
+    rings: std::ffi::c::Ptr[std::ffi::c::Void]
+    sqes: std::ffi::c::Ptr[std::ffi::c::Void]
+    buffer: std::ffi::c::Ptr[std::ffi::c::Void]
+
+# The ring (none before `open`), and its counters: 0 the submission tail,
+# 1 the syscalls made.
+opaque context struct Ring:
+    open: MutableVector[Mapped]
+    cells: MutableArray[int]
+
+error RingFailed:
+    step: str
+    code: int
+
+fn create() -> Ring:
+    Ring {open: std::mutable_vector::from_list([]), cells: std::mutable_array::create(2, 0)}
+
+fn cl(x: int) -> std::ffi::c::Long:
+    if x < -9223372036854775808:
+        -9223372036854775808
+    elif x > 9223372036854775807:
+        9223372036854775807
+    else:
+        x
+
+fn cu(x: int) -> std::ffi::c::UInt:
+    if x < 0:
+        0
+    elif x > 4294967295:
+        4294967295
+    else:
+        x
+
+fn cint(x: int) -> std::ffi::c::Int:
+    if x < -2147483648:
+        -2147483648
+    elif x > 2147483647:
+        2147483647
+    else:
+        x
+
+fn cull(x: int) -> std::ffi::c::ULongLong:
+    if x < 0:
+        0
+    elif x > 18446744073709551615:
+        18446744073709551615
+    else:
+        x
+
+fn opcode(x: int) -> std::ffi::c::UChar:
+    if x < 0:
+        0
+    elif x > 255:
+        255
+    else:
+        x
+
+fn index8(x: int) -> int:
+    bit_and(x, 7)
+
+fn index16(x: int) -> int:
+    bit_and(x, 15)
+
+# Set up a ring of 8 entries and map it. The layouts above are this
+# kernel's or the ring is refused.
+fn open(context r: Ring) errors RingFailed, NativeEditNull, NativeViewNull, IndexNotFound:
+    params = c_calloc(1, 120)
+    # IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN
+    std::binary::store(std::binary::native::edit(Params, params), Params.flags, 12288)
+    fd = c_syscall(425, cl(8), params)
+    if fd < 0:
+        params.c_free()
+        fail RingFailed {step: "io_uring_setup", code: fd}
+    p = std::binary::native::view(Params, params)
+    same = p.sq_entries == 8 and p.cq_entries == 16 and p.sq_head == 0 and p.sq_tail == 4 and p.cq_head == 8 and p.cq_tail == 12 and p.cq_cqes == 64 and p.sq_array == 320 and p.sq_mask == 16 and p.cq_mask == 20
+    features = p.features
+    params.c_free()
+    if not same:
+        cint(fd).c_close()
+        fail RingFailed {step: "layout", code: 0}
+    # IORING_FEAT_SINGLE_MMAP is bit 0: one mapping holds both rings.
+    if bit_and(features, 1) != 1:
+        cint(fd).c_close()
+        fail RingFailed {step: "features", code: features}
+    # PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE; IORING_OFF_SQES.
+    anywhere = std::ffi::c::null[std::ffi::c::Void]()
+    rings = anywhere.c_mmap(352, 3, 32769, cint(fd), 0)
+    sqes = anywhere.c_mmap(512, 3, 32769, cint(fd), 268435456)
+    e = std::binary::native::edit(Rings, rings)
+    loop i from 0 to 8:
+        std::binary::store_element(e.sq_array, i, cu(i))
+    r.open.push(Mapped {fd: cint(fd), rings: rings, sqes: sqes, buffer: c_calloc(1, 4096)})
+
+# Queue one operation: OP on FD with LEN and OFF, its buffer the ring's
+# (WITH_BUFFER) or none. No syscall.
+nomethod fn queue(op: int, fd: int, len: int, off: int, with_buffer: bool, user_data: int, context r: Ring) errors NativeEditNull, IndexNotFound:
+    tail = r.cells.at(0)
+    sqe = std::binary::element(std::binary::native::edit(Sqes, r.open.element(0).sqes).entries, index8(tail))
+    std::binary::store(sqe, Sqe.opcode, opcode(op))
+    std::binary::store(sqe, Sqe.fd, cint(fd))
+    std::binary::store(sqe, Sqe.off, cull(off))
+    if with_buffer:
+        std::binary::store(sqe, Sqe.addr, r.open.element(0).buffer)
+    else:
+        none = std::ffi::c::null[std::ffi::c::Void]()
+        std::binary::store(sqe, Sqe.addr, none)
+    std::binary::store(sqe, Sqe.len, cu(len))
+    std::binary::store(sqe, Sqe.op_flags, 0)
+    std::binary::store(sqe, Sqe.user_data, cull(user_data))
+    r.cells.set(0, tail + 1)
+    # Publish: the kernel reads the tail inside io_uring_enter.
+    std::binary::store(std::binary::native::edit(Rings, r.open.element(0).rings), Rings.sq_tail, cu(tail + 1))
+
+# Submit what is queued and wait for one completion: its result. ONE
+# syscall; the completion is read from the mapped ring.
+nomethod fn complete(queued: int, context r: Ring) -> int errors RingFailed, NativeEditNull, NativeViewNull, IndexNotFound:
+    r.cells.set(1, r.cells.at(1) + 1)
+    # IORING_ENTER_GETEVENTS
+    none = std::ffi::c::null[std::ffi::c::Void]()
+    n = c_syscall(426, cl(r.open.element(0).fd), cl(queued), cl(1), cl(1), none, cl(0))
+    if n < 0:
+        fail RingFailed {step: "io_uring_enter", code: n}
+    v = std::binary::native::view(Rings, r.open.element(0).rings)
+    head = v.cq_head
+    if head == v.cq_tail:
+        fail RingFailed {step: "no completion", code: 0}
+    res = std::binary::element(v.cqes, index16(head)).res
+    std::binary::store(std::binary::native::edit(Rings, r.open.element(0).rings), Rings.cq_head, cu(head + 1))
+    res
+
+fn nul() -> std::byte::Byte:
+    0
+
+# TEXT's bytes and a terminating NUL into the ring's buffer: the bytes
+# written, the NUL not counted.
+fn fill(text: str, context r: Ring) -> int errors IndexNotFound:
+    data = std::abi::bytes::from_list(std::str::encode_utf8(text).append(nul()))
+    count = std::abi::bytes::length(data).value
+    data.copy_in(r.open.element(0).buffer, count)
+    count - 1
+
+# The first COUNT bytes of the ring's buffer.
+fn drain(count: int, context r: Ring) -> std::abi::bytes::Bytes errors UpperOverrun, std::abi::AbiIntegerAboveRange, std::abi::AbiIntegerBelowRange, IndexNotFound:
+    n = std::abi::usize(count)
+    fresh = std::abi::bytes::zeroed(n)
+    size = n.value
+    out = r.open.element(0).buffer.copy_out(fresh, size)
+    out.dest.freeze_prefix(n)
+
+fn close(context r: Ring) errors IndexNotFound:
+    {fd, rings, sqes, buffer} = r.open.pop()
+    rings.c_munmap(352)
+    sqes.c_munmap(512)
+    buffer.c_free()
+    fd.c_close()
+    unit
+
+nomethod fn line(label: str, n: int) -> str:
+    label.concat(std::int::to_string(n))
+
+fn main(nops: int, context r: Ring) -> List[str] errors RingFailed, NativeEditNull, NativeViewNull, IndexNotFound, UpperOverrun, std::abi::AbiIntegerAboveRange, std::abi::AbiIntegerBelowRange:
+    open()
+    # A file's life, every step an operation of the ring: IORING_OP_OPENAT
+    # (18; O_RDWR | O_CREAT | O_TRUNC, mode 0644), WRITE (23), READ (22),
+    # CLOSE (19). AT_FDCWD is -100.
+    fill("uring-pure.tmp")
+    queue(18, -100, 420, 0, true, 1)
+    std::binary::store(std::binary::element(std::binary::native::edit(Sqes, r.open.element(0).sqes).entries, index8(r.cells.at(0) - 1)), Sqe.op_flags, 578)
+    fd = complete(1)
+    length = fill("written by Botlish through its own ring")
+    queue(23, fd, length, 0, true, 2)
+    written = complete(1)
+    fill("........................................")
+    queue(22, fd, 4096, 0, true, 3)
+    read = complete(1)
+    text = std::abi::bytes::decode_utf8(drain(read)):
+        on InvalidUtf8:
+            "(not text)"
+    queue(19, fd, 0, 0, false, 4)
+    closed = complete(1)
+    # The ring's own cost: NOPS no-op operations (IORING_OP_NOP, 0), one
+    # syscall each.
+    cpu = c_clock()
+    loop i from 0 to nops:
+        queue(0, -1, 0, 0, false, i)
+        complete(1)
+    used = c_clock() - cpu
+    syscalls = r.cells.at(1)
+    close()
+    c_unlink(std::abi::bytes::from_list(std::str::encode_utf8("uring-pure.tmp").append(nul())))
+    opened = if fd >= 0:
+        1
+    else:
+        0
+    [line("opened ", opened), line("written ", written), line("read ", read), "text ".concat(text), line("closed ", closed), line("nops ", nops).concat(line(" cpu us ", used)), line("syscalls ", syscalls)]
+
+arguments = argv():
+    on InvalidArgumentEncoding:
+        []
+count_text = arguments.at(1):
+    on IndexNotFound:
+        "1000"
+count = std::int::from_string(count_text):
+    on InvalidIntegerText:
+        1000
+
+with context create()
+main(count):
+    on RingFailed failure:
+        ["RingFailed ".concat(failure.step).concat(line(": ", failure.code))]
+    on NativeEditNull:
+        ["NativeEditNull"]
+    on NativeViewNull:
+        ["NativeViewNull"]
+    on IndexNotFound:
+        ["IndexNotFound"]
+    on UpperOverrun:
+        ["UpperOverrun"]
+    on std::abi::AbiIntegerAboveRange:
+        ["AbiIntegerAboveRange"]
+    on std::abi::AbiIntegerBelowRange:
+        ["AbiIntegerBelowRange"]

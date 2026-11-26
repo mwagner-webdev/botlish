@@ -1,0 +1,77 @@
+# files.bot -- reading a file through io_uring read operations
+# (audit/io-uring): DEPTH tasks, each reading its share of the file's
+# CHUNK-byte blocks at explicit offsets, every byte summed (the consumer's
+# one pass) and the sum checked.
+#
+#   files.bot BLOCKS CHUNK DEPTH SHARE COLD
+#
+# COLD 1 evicts the file from the page cache first, so every read goes to
+# the storage: the reads in flight then overlap, DEPTH at a time.
+#
+# The file holds BLOCKS blocks; SHARE is BLOCKS / DEPTH, which the caller
+# computes (Botlish has no integer division) and DEPTH must divide BLOCKS.
+import fxn
+import params
+import std::event_loop
+import tally
+import ulog
+import uring
+import type std::event_loop::Delivery
+
+c_bytes = 0
+c_sum = 1
+c_reads = 2
+
+nomethod fn reader(fd: int, first: int, blocks: int, depth: int, chunk: uring::Capacity, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    loop k from 0 to blocks:
+        block = first + k * depth
+        got = uring::read_wait(fd, chunk, block * chunk, reg)
+        if got.result <= 0:
+            break
+        tally::add(c_reads, 1)
+        tally::add(c_bytes, got.result)
+        tally::add(c_sum, fxn::sum(got.data))
+    std::event_loop::revoke(reg)
+    blocks
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops, t: tally::Tally) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered:
+    blocks = params::arg(1, 256)
+    chunk = uring::capacity(params::arg(2, 65536))
+    depth = params::arg(3, 1)
+    share = params::arg(4, 256)
+    size = blocks * chunk
+    fd = fxn::file(0, size)
+    if params::arg(5, 0) == 1:
+        ulog::say("evicted ", fxn::evict(fd))
+    ulog::say2("file descriptor ok ", ulog::bit(fd >= 0), " blocks ", blocks)
+    wall = fxn::now_us()
+    cpu = fxn::thread_cpu_us()
+    loop i from 0 to depth:
+        # Task I reads blocks I, I + DEPTH, ...
+        coroutine {step, first} = reader(fd, i, share, depth, chunk)
+        std::event_loop::adopt(step, first)
+    std::event_loop::run()
+    cpu_used = fxn::thread_cpu_us() - cpu
+    wall_used = fxn::now_us() - wall
+    s = uring::stats()
+    ulog::say2("bytes ", tally::get(c_bytes), " sum ok ", ulog::bit(tally::get(c_sum) == fxn::file_sum(size)))
+    ulog::say2("wall us ", wall_used, " loop cpu us ", cpu_used)
+    ulog::say2("syscalls ", s.enters, " reads ", tally::get(c_reads))
+    ulog::say2("turns ", std::event_loop::turn_number(), " inflight max ", s.inflight_max)
+    fxn::close(fd)
+    fxn::unlink(0)
+    ulog::say2("inflight ", uring::inflight(), " leaked at close ", uring::close())
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+with context tally::create()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]

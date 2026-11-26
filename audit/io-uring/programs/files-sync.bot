@@ -1,0 +1,82 @@
+# files-sync.bot -- files.bot's read with the standard library's blocking
+# read (std::linux::read: one read(2) a block), no event loop: the baseline
+# the census compares io_uring's file reads with.
+#
+#   files-sync.bot BLOCKS CHUNK COLD
+#
+# COLD 1 evicts the file from the page cache first.
+direct module
+
+import fxn
+import params
+import std::abi
+import std::abi::bytes
+import std::linux
+import std::mutable_array
+import std::int
+import std::str
+
+type Size = Int in 1..1048576
+
+fn size_of(n: int) -> Size:
+    if n < 1:
+        1
+    elif n > 1048576:
+        1048576
+    else:
+        n
+
+type Descriptor = Int in 0..2147483647
+
+fn descriptor(fd: int) -> Descriptor:
+    if fd < 0:
+        0
+    elif fd > 2147483647:
+        2147483647
+    else:
+        fd
+
+fn prefix(data: std::abi::bytes::MutableBytes, count: int) -> std::abi::bytes::Bytes errors UpperOverrun, std::abi::AbiIntegerAboveRange, std::abi::AbiIntegerBelowRange:
+    data.freeze_prefix(std::abi::usize(count))
+
+nomethod fn line(label: str, n: int) -> str:
+    label.concat(std::int::to_string(n))
+
+fn main() -> List[str] errors IndexNotFound:
+    blocks = params::arg(1, 256)
+    chunk = size_of(params::arg(2, 65536))
+    size = blocks * chunk
+    fd = descriptor(fxn::file(0, size))
+    if params::arg(3, 0) == 1:
+        fxn::evict(fd)
+    # bytes, sum, reads
+    cells = std::mutable_array::create(3, 0)
+    wall = fxn::now_us()
+    cpu = fxn::thread_cpu_us()
+    loop:
+        r = std::abi::I32 {value: fd}.read(std::abi::bytes::zeroed(std::abi::Usize {value: chunk}))
+        if r.result <= 0:
+            break
+        data = r.data.prefix(r.result):
+            on UpperOverrun:
+                break
+            on std::abi::AbiIntegerAboveRange:
+                break
+            on std::abi::AbiIntegerBelowRange:
+                break
+        cells.set(0, cells.at(0) + r.result)
+        cells.set(1, cells.at(1) + fxn::sum(data))
+        cells.set(2, cells.at(2) + 1)
+    cpu_used = fxn::thread_cpu_us() - cpu
+    wall_used = fxn::now_us() - wall
+    ok = if cells.at(1) == fxn::file_sum(size):
+        1
+    else:
+        0
+    fxn::close(fd)
+    fxn::unlink(0)
+    [line("bytes ", cells.at(0)).concat(line(" sum ok ", ok)), line("wall us ", wall_used).concat(line(" loop cpu us ", cpu_used)), line("syscalls ", cells.at(2) + 1).concat(line(" reads ", cells.at(2)))]
+
+main():
+    on IndexNotFound:
+        ["IndexNotFound"]

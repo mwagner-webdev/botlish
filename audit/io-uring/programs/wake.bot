@@ -1,0 +1,157 @@
+# wake.bot -- the Driver contract's other half on io_uring (audit/io-uring):
+# cross-thread wakeups (a producer thread posting to an endpoint), an idle
+# sleep, timer accuracy, and readiness watches (the production driver's
+# model, kept: POLL_ADD operations).
+import fxn
+import std::event_loop
+import std::mutable_array
+import tally
+import ulog
+import uring
+import type std::event_loop::Delivery
+import type std::event_loop::Wake
+
+# tally cells
+c_received = 0
+c_late = 1
+c_max = 2
+c_order = 3
+
+nomethod fn consumer(reg: std::event_loop::Reg, count: int, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault:
+    loop i from 0 to count:
+        e = std::event_loop::wait(reg)
+        if e.reason != Wake::Event:
+            break
+        latency = uring::now_us() - e.b
+        tally::add(c_received, 1)
+        if e.a != i:
+            tally::add(c_order, 1)
+        if latency > 5000:
+            tally::add(c_late, 1)
+        if latency > tally::get(c_max):
+            tally::add(c_max, latency - tally::get(c_max))
+    std::event_loop::revoke(reg)
+    count
+
+nomethod fn sleeper(us: int, context ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault:
+    std::event_loop::sleep(us)
+    us
+
+# Sleep US microseconds ROUNDS times: the worst lateness, microseconds.
+nomethod fn timers(us: int, rounds: int, context ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, IndexNotFound:
+    worst = std::mutable_array::create(1, 0)
+    loop i from 0 to rounds:
+        # The loop's own clock (a turn's time): a sleep's deadline is
+        # counted from it.
+        start = std::event_loop::now()
+        std::event_loop::sleep(us)
+        late = std::event_loop::now() - start - us
+        if late > worst.at(0):
+            worst.set(0, late)
+        if late < 0:
+            ulog::say("timer early by ", 0 - late)
+    ulog::say2("timer us ", us, " worst lateness us ", worst.at(0))
+    rounds
+
+# A readiness watch of the listening socket, then of a connection: the
+# production driver's Watch, on the ring.
+nomethod fn readiness(lfd: int, context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    src = std::event_loop::source(Delivery::Coalesce, 1, :keep_alive)
+    before = uring::stats()
+    w = uring::watch(lfd, uring::Interest::Readable, src)
+    fxn::clients(fxn::port(lfd), 1, 3, 32, 0, 0)
+    e = std::event_loop::wait(src)
+    ulog::say2("watch readiness bits ", e.a, " is the listener ", ulog::bit(e.b == lfd))
+    fd = fxn::accept_nb(lfd)
+    uring::unwatch(w)
+    csrc = std::event_loop::source(Delivery::Coalesce, 1, :keep_alive)
+    cw = uring::watch(fd, uring::Interest::Readable, csrc)
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    loop i from 0 to 3:
+        if i == 0:
+            std::event_loop::wait(csrc)
+        else:
+            uring::readable(cw)
+        # Ready: this recv completes while it is submitted.
+        got = uring::recv_wait(fd, uring::capacity(64), reg)
+        uring::send_wait(fd, got.data, reg)
+    after = uring::stats()
+    uring::unwatch(cw)
+    uring::close_wait(fd, reg)
+    fxn::join()
+    ulog::say2("watch echoes verified ", fxn::replies(), " client errors ", fxn::failures())
+    ulog::say2("watch armings ", 5, " syscalls in all ", after.enters - before.enters)
+    std::event_loop::revoke(src)
+    std::event_loop::revoke(csrc)
+    std::event_loop::revoke(reg)
+    fxn::reset()
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops, t: tally::Tally) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered, IndexNotFound:
+    # Wakeups: 300 records, one every 300 us, from a thread.
+    reg = std::event_loop::source(Delivery::Reliable, 64, :keep_alive)
+    endpoint = uring::endpoint(64)
+    coroutine {step, first} = consumer(reg, 300)
+    std::event_loop::adopt(step, first)
+    fxn::producer(uring::loop_handle(), endpoint, std::event_loop::native_slot(reg), std::event_loop::native_generation(reg), 300, 300)
+    std::event_loop::run()
+    refused = fxn::producers_join()
+    s = uring::stats()
+    ulog::say2("received ", tally::get(c_received), " out of order ", tally::get(c_order))
+    ulog::say2("posts later than 5 ms ", tally::get(c_late), " max latency us ", tally::get(c_max))
+    ulog::say2("eventfd writes ", s.eventfd_writes, " wake completions ", s.wakeups)
+    ulog::say2("refused posts ", refused, " syscalls ", s.enters)
+
+    # A burst: 2000 records as fast as the endpoint takes them.
+    burst = std::event_loop::source(Delivery::Reliable, 64, :keep_alive)
+    coroutine {step: bs, first: bf} = consumer(burst, 2000)
+    std::event_loop::adopt(bs, bf)
+    b0 = uring::stats()
+    received = tally::get(c_received)
+    fxn::producer(uring::loop_handle(), endpoint, std::event_loop::native_slot(burst), std::event_loop::native_generation(burst), 2000, 0)
+    std::event_loop::run()
+    fxn::producers_join()
+    b1 = uring::stats()
+    ulog::say2("burst received ", tally::get(c_received) - received, " burst syscalls ", b1.enters - b0.enters)
+    ulog::say2("burst eventfd writes ", b1.eventfd_writes - b0.eventfd_writes, " held ", b1.holds - b0.holds)
+
+    # Idle: one 300 ms sleep.
+    i0 = uring::stats()
+    cpu = fxn::thread_cpu_us()
+    turn = std::event_loop::turn_number()
+    coroutine {step: is, first: if0} = sleeper(300000)
+    std::event_loop::adopt(is, if0)
+    std::event_loop::run()
+    i1 = uring::stats()
+    ulog::say2("idle turns ", std::event_loop::turn_number() - turn, " idle syscalls ", i1.enters - i0.enters)
+    ulog::say("idle cpu us ", fxn::thread_cpu_us() - cpu)
+
+    # Timers.
+    coroutine {step: ts, first: tf} = timers(200, 200)
+    std::event_loop::adopt(ts, tf)
+    std::event_loop::run()
+    coroutine {step: ts2, first: tf2} = timers(5000, 20)
+    std::event_loop::adopt(ts2, tf2)
+    std::event_loop::run()
+
+    # Readiness.
+    lfd = fxn::listen(true)
+    coroutine {step: rs, first: rf} = readiness(lfd)
+    std::event_loop::adopt(rs, rf)
+    std::event_loop::run()
+    fxn::close(lfd)
+    ulog::say2("inflight ", uring::inflight(), " leaked at close ", uring::close())
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+with context tally::create()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]
+    on IndexNotFound:
+        ["IndexNotFound"]

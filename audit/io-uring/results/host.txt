@@ -1,0 +1,7 @@
+kernel: Linux 6.18.44-fc-v880
+machine: x86_64, 4 processors, Intel(R) Xeon(R) Processor @ 2.10GHz
+glibc: glibc 2.39
+cc: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+kernel.io_uring_disabled: 0
+ring setup flags accepted: 0x3210 (DEFER_TASKRUN | SINGLE_ISSUER | TASKRUN_FLAG | CLAMP); features 0x3ffff
+botlish: 357f1cf (the commit the census branched from)

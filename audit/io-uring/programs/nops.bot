@@ -1,0 +1,62 @@
+# nops.bot -- where an operation's time goes (audit/io-uring): ROUNDS rounds
+# of BATCH no-op operations queued together and awaited, against the same
+# number of scheduler turns with no operation at all (yield_now).
+#
+#   nops.bot ROUNDS BATCH
+import fxn
+import params
+import std::event_loop
+import ulog
+import uring
+import type std::event_loop::Delivery
+
+nomethod fn nops(rounds: int, batch: int, context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    reg = std::event_loop::source(Delivery::Reliable, 64, :keep_alive)
+    loop r from 0 to rounds:
+        loop i from 0 to batch:
+            # Its record is its whole result: nothing to take.
+            uring::settle(uring::nop(reg))
+        loop i from 0 to batch:
+            std::event_loop::wait(reg)
+    std::event_loop::revoke(reg)
+    rounds
+
+nomethod fn yields(rounds: int, context ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault:
+    loop r from 0 to rounds:
+        std::event_loop::yield_now()
+    rounds
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered:
+    rounds = params::arg(1, 20000)
+    batch = params::arg(2, 1)
+    s0 = uring::stats()
+    cpu = fxn::thread_cpu_us()
+    coroutine {step, first} = nops(rounds, batch)
+    std::event_loop::adopt(step, first)
+    std::event_loop::run()
+    used = fxn::thread_cpu_us() - cpu
+    s1 = uring::stats()
+    ulog::say2("nops ", rounds * batch, " cpu us ", used)
+    ulog::say2("nop syscalls ", s1.enters - s0.enters, " nop turns ", std::event_loop::turn_number())
+    turn = std::event_loop::turn_number()
+    cpu2 = fxn::thread_cpu_us()
+    coroutine {step: ys, first: yf} = yields(rounds)
+    std::event_loop::adopt(ys, yf)
+    std::event_loop::run()
+    used2 = fxn::thread_cpu_us() - cpu2
+    s2 = uring::stats()
+    ulog::say2("yields ", rounds, " yield cpu us ", used2)
+    ulog::say2("yield syscalls ", s2.enters - s1.enters, " yield turns ", std::event_loop::turn_number() - turn)
+    ulog::say2("inflight ", uring::inflight(), " leaked at close ", uring::close())
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]
