@@ -1,0 +1,22 @@
+# tally.bot -- a scenario program's counters: an installed context, so every
+# task of the program counts into the same cells.
+import std::mutable_array
+
+opaque context struct Tally:
+    cells: MutableArray[int]
+
+fn create() -> Tally:
+    Tally {cells: std::mutable_array::create(16, 0)}
+
+nomethod fn add(i: int, n: int, context t: Tally):
+    now = t.cells.at(i):
+        on IndexNotFound:
+            return unit
+    t.cells.set(i, now + n):
+        on IndexNotFound:
+            unit
+
+nomethod fn get(i: int, context t: Tally) -> int:
+    t.cells.at(i):
+        on IndexNotFound:
+            0

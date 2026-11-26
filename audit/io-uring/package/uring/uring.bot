@@ -1,0 +1,461 @@
+# uring.bot -- the io_uring prototype driver of std::event_loop
+# (audit/io-uring; IO-URING-VIABILITY-CENSUS-MILESTONE-1.md). An experiment:
+# evidence for the census, never loaded by production code. Hand-installed as
+# APP/.bot_modules/uring (audit/io-uring/tools/app.tcl), it links its C
+# adapter, native/uring.c, from the archive built beside it.
+#
+#   with context std::event_loop::create(64)
+#   with context uring::create()          the driver (io_uring)
+#   with context uring::ops()             the I/O capability (Ops)
+#
+# Two contexts, two authorities, as the production driver's Linux and Native
+# (packages/event_loop_linux):
+#
+# * Uring implements std::event_loop::Driver: the clock, the wait, the
+#   records. ONE io_uring_enter per wait submits every operation queued since
+#   the last one and sleeps until a completion, a wakeup or the deadline.
+# * Ops is what code doing I/O needs: completion operations (recv, send,
+#   read, write, accept, openat, close, fsync), readiness watches and
+#   endpoints. A library that requires only Ops (and std::event_loop::Loop)
+#   can start operations and wait for them, never run the scheduler.
+#
+# AN OPERATION is queued in memory (no syscall) and delivers ONE record to
+# the registration it names when the kernel completes it: Event.a its result
+# (bytes, a descriptor, 0, or the kernel's -errno), Event.b its token. An
+# operation is an Op -- a resource: where its owner's lexical scope ends
+# before its result was taken, the operation is detached (cancelled in the
+# kernel, its buffer released by the adapter once the kernel has given it
+# back). So an operation abandoned on any path -- a failure, a revoked
+# registration, an abandoned task -- leaves nothing in flight that refers to
+# the program.
+#
+# BYTES NEVER STAY EXPOSED. The kernel keeps the address of an operation's
+# buffer until the operation completes, and Botlish byte storage is exposed
+# to C only for the duration of one call (C-POINTER-BORROWING.md: noescape).
+# So an operation's buffer is the adapter's: send and write copy the Bytes
+# in when the operation is queued (a `read noescape` exposure), take copies
+# a recv's or read's bytes out when its result is taken (a `write noescape`
+# exposure). One copy each way; no address of Botlish storage outlives a
+# call, and Botlish holds no address at all.
+#
+# Native programs only: the Tcl backends refuse a C call.
+import std::abi
+import std::abi::bytes
+import std::event_loop
+import std::ffi::c
+import std::mutable_array
+import type std::event_loop::Wake
+
+extern c library "uring" static at "native/liburing_proto.a"
+
+extern c fn urn_abi() -> std::ffi::c::Int
+extern c fn urn_open(flags: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_close(lp: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_now() -> std::ffi::c::LongLong
+extern c fn urn_cpu_us() -> std::ffi::c::LongLong
+extern c fn urn_stat(lp: std::ffi::c::Int, i: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_info(lp: std::ffi::c::Int, i: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_block(lp: std::ffi::c::Int, deadline: std::ffi::c::LongLong) -> std::ffi::c::Int
+extern c fn urn_take(lp: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_gen(lp: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_a(lp: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_b(lp: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_hold(lp: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_release(lp: std::ffi::c::Int, slot: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_endpoint_open(lp: std::ffi::c::Int, capacity: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_wake(lp: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_inflight(lp: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn urn_recv(lp: std::ffi::c::Int, fd: std::ffi::c::Int, cap: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_read(lp: std::ffi::c::Int, fd: std::ffi::c::Int, cap: std::ffi::c::Int, offset: std::ffi::c::LongLong, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_send(lp: std::ffi::c::Int, fd: std::ffi::c::Int, data: std::ffi::c::Ptr[std::ffi::c::Void] read noescape, len: std::ffi::c::ULong, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_write(lp: std::ffi::c::Int, fd: std::ffi::c::Int, data: std::ffi::c::Ptr[std::ffi::c::Void] read noescape, len: std::ffi::c::ULong, offset: std::ffi::c::LongLong, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_accept(lp: std::ffi::c::Int, fd: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_openat(lp: std::ffi::c::Int, path: std::ffi::c::Ptr[std::ffi::c::Void] read noescape, len: std::ffi::c::ULong, flags: std::ffi::c::Int, mode: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_close_fd(lp: std::ffi::c::Int, fd: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_fsync(lp: std::ffi::c::Int, fd: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_nop(lp: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_poll(lp: std::ffi::c::Int, fd: std::ffi::c::Int, interest: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int) -> std::ffi::c::LongLong
+extern c fn urn_poll_rearm(lp: std::ffi::c::Int, token: std::ffi::c::LongLong) -> std::ffi::c::Int
+extern c fn urn_result(lp: std::ffi::c::Int, token: std::ffi::c::LongLong, dst: std::ffi::c::Ptr[std::ffi::c::Void] write noescape, cap: std::ffi::c::ULong) -> std::ffi::c::LongLong
+extern c fn urn_finish(lp: std::ffi::c::Int, token: std::ffi::c::LongLong) -> std::ffi::c::LongLong
+extern c fn urn_detach(lp: std::ffi::c::Int, token: std::ffi::c::LongLong) -> std::ffi::c::Int
+
+# The adapter's counters (stats).
+struct Stats:
+    blocks: int
+    sleeps: int
+    poll_syscalls: int
+    polls_skipped: int
+    enters: int
+    sqes: int
+    cqes: int
+    wakeups: int
+    eventfd_writes: int
+    posts: int
+    refused_posts: int
+    records_taken: int
+    holds: int
+    releases: int
+    sq_flushes: int
+    inflight_max: int
+    bytes_in: int
+    bytes_out: int
+    detached: int
+    cancels: int
+    timeouts: int
+    dropped: int
+
+# The driver: its loop's handle (> 0), or the negated errno opening it failed
+# with (-38, ENOSYS: no io_uring or a kernel too old; -1, EPERM: io_uring is
+# disabled for this process).
+opaque context struct Uring:
+    state: MutableArray[int]
+
+# The I/O capability (made by ops, from an installed driver).
+opaque context struct Ops:
+    lh: Handle
+
+type Handle = Int in -2147483648..2147483647
+
+# The bytes an operation may move: its buffer's size.
+type Capacity = Int in 1..1048576
+
+private abi = 1
+
+# An operation in flight: a resource. Its result is taken once, with take
+# (a recv's or read's bytes), descriptor (an accept's or openat's) or
+# settle (any other: its record was the whole result); an Op whose scope
+# ends before that is detached (abandon).
+opaque resource struct Op:
+    token: int
+    cap: Capacity
+
+# An operation and its token (tagged).
+struct Tagged:
+    op: Op
+    token: int
+
+# What a recv or read produced: RESULT the kernel's result (> 0 the bytes,
+# 0 end of stream, < 0 its -errno), DATA those bytes.
+struct Taken:
+    result: int
+    data: std::abi::bytes::Bytes
+
+# A readiness watch of a descriptor (the production driver's Watch).
+opaque struct Watch:
+    token: int
+    reg: std::event_loop::Reg
+
+fn ci(x: int) -> std::ffi::c::Int:
+    if x < -2147483648:
+        -2147483648
+    elif x > 2147483647:
+        2147483647
+    else:
+        x
+
+fn cll(x: int) -> std::ffi::c::LongLong:
+    if x < -9223372036854775808:
+        -9223372036854775808
+    elif x > 9223372036854775807:
+        9223372036854775807
+    else:
+        x
+
+# N as a buffer size (clamped to what an operation may move).
+fn capacity(n: int) -> Capacity:
+    if n < 1:
+        1
+    elif n > 1048576:
+        1048576
+    else:
+        n
+
+fn create() -> Uring:
+    opened = if urn_abi() == abi:
+        urn_open(0) + 0
+    else:
+        -71
+    Uring {state: std::mutable_array::from_list([opened])}
+
+private fn handle(context d: Uring) -> int:
+    d.state.at(0):
+        on IndexNotFound:
+            -1
+
+# 0, or the negated errno opening the ring failed with.
+fn status(context d: Uring) -> int:
+    h = handle()
+    if h > 0:
+        0
+    else:
+        h
+
+# --- std::event_loop::Driver
+
+fn clock(context d: Uring) -> int:
+    urn_now()
+
+fn block(deadline: int, context d: Uring) -> int errors std::event_loop::DriverFault:
+    n = ci(handle()).urn_block(cll(deadline))
+    if n < 0:
+        fail std::event_loop::DriverFault {code: n}
+    n
+
+fn take_record(context d: Uring) -> int:
+    ci(handle()).urn_take()
+
+fn record_gen(context d: Uring) -> int:
+    ci(handle()).urn_gen()
+
+fn record_a(context d: Uring) -> int:
+    ci(handle()).urn_a()
+
+fn record_b(context d: Uring) -> int:
+    ci(handle()).urn_b()
+
+fn hold_record(context d: Uring) -> int:
+    ci(handle()).urn_hold()
+
+fn release_held(slot: int, context d: Uring) -> int:
+    ci(handle()).urn_release(ci(slot))
+
+# Close the ring: everything in flight is cancelled and awaited first. The
+# operations the kernel had not given back in time (0 in every run of the
+# census).
+fn close(context d: Uring) -> int:
+    ci(handle()).urn_close()
+
+# The I/O capability of the installed driver.
+fn ops(context d: Uring) -> Ops:
+    Ops {lh: ci(handle())}
+
+# The handle a native library posts with (urn_post's LOOP).
+fn loop_handle(context u: Ops) -> int:
+    u.lh + 0
+
+# --- Ops: operations
+
+private nomethod fn started(token: int, cap: Capacity) -> Op errors std::event_loop::DriverFault:
+    if token < 0:
+        fail std::event_loop::DriverFault {code: token}
+    Op {token: token, cap: cap}
+
+private fn slot_of(reg: std::event_loop::Reg) -> std::ffi::c::Int:
+    ci(std::event_loop::native_slot(reg))
+
+private fn gen_of(reg: std::event_loop::Reg) -> std::ffi::c::Int:
+    ci(std::event_loop::native_generation(reg))
+
+# recv(2) of at most CAP bytes from socket FD.
+nomethod fn recv(fd: int, cap: Capacity, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_recv(ci(fd), cap, slot_of(reg), gen_of(reg)), cap)
+
+# read(2) of at most CAP bytes of FD at OFFSET (-1: the file's position).
+nomethod fn read(fd: int, cap: Capacity, offset: int, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_read(ci(fd), cap, cll(offset), slot_of(reg), gen_of(reg)), cap)
+
+# send(2) of DATA to socket FD: all of it, or an error (the kernel completes
+# a short send of a stream itself). DATA is copied: it is free at once.
+nomethod fn send(fd: int, data: std::abi::bytes::Bytes, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_send(ci(fd), data, std::abi::bytes::length(data).value, slot_of(reg), gen_of(reg)), 1)
+
+# write(2) of DATA to FD at OFFSET (-1: the file's position).
+nomethod fn write(fd: int, data: std::abi::bytes::Bytes, offset: int, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_write(ci(fd), data, std::abi::bytes::length(data).value, cll(offset), slot_of(reg), gen_of(reg)), 1)
+
+# accept4(2) on listening socket FD: the result is the new descriptor.
+nomethod fn accept(fd: int, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_accept(ci(fd), slot_of(reg), gen_of(reg)), 1)
+
+# openat(2) of PATH (its bytes, no terminator) relative to the working
+# directory with FLAGS and MODE: the result is the descriptor.
+nomethod fn openat(path: std::abi::bytes::Bytes, flags: int, mode: int, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_openat(path, std::abi::bytes::length(path).value, ci(flags), ci(mode), slot_of(reg), gen_of(reg)), 1)
+
+# close(2) of FD.
+nomethod fn close_fd(fd: int, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_close_fd(ci(fd), slot_of(reg), gen_of(reg)), 1)
+
+# fsync(2) of FD.
+nomethod fn fsync(fd: int, reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_fsync(ci(fd), slot_of(reg), gen_of(reg)), 1)
+
+# An operation that does nothing in the kernel (measurements).
+nomethod fn nop(reg: std::event_loop::Reg, context u: Ops) -> Op errors std::event_loop::DriverFault:
+    started(ci(u.lh).urn_nop(slot_of(reg), gen_of(reg)), 1)
+
+# OP and its token (what its record's Event.b carries), for a holder of
+# several operations on one registration. An Op is affine: handing it to a
+# function moves it there, so nothing can look at an operation it does not
+# then own -- what a holder needs to know of one comes back beside it.
+fn tagged(op: Op) -> Tagged:
+    t = op.token
+    Tagged {op: op, token: t}
+
+# The first COUNT bytes of DATA.
+private fn prefix(data: std::abi::bytes::MutableBytes, count: int) -> std::abi::bytes::Bytes errors UpperOverrun, std::abi::AbiIntegerAboveRange, std::abi::AbiIntegerBelowRange:
+    data.freeze_prefix(std::abi::usize(count))
+
+private fn no_bytes() -> std::abi::bytes::Bytes:
+    std::abi::bytes::from_list([])
+
+# Take the bytes of a completed recv or read: the operation ends. Before
+# its record arrived, or for another kind of operation: RESULT -22.
+fn take(op: Op, context u: Ops) -> Taken:
+    {token: t, cap} = op
+    r = ci(u.lh).urn_result(cll(t), std::abi::bytes::zeroed(std::abi::Usize {value: cap}), cap)
+    if r.result <= 0:
+        return Taken {result: r.result, data: no_bytes()}
+    data = r.dst.prefix(r.result):
+        on UpperOverrun:
+            no_bytes()
+        on std::abi::AbiIntegerAboveRange:
+            no_bytes()
+        on std::abi::AbiIntegerBelowRange:
+            no_bytes()
+    Taken {result: r.result, data: data}
+
+# Take the descriptor of a completed accept or openat (or its -errno): the
+# operation ends and the descriptor is the caller's.
+fn descriptor(op: Op, context u: Ops) -> int:
+    {token: t, cap} = op
+    ci(u.lh).urn_finish(cll(t)) + cap - cap
+
+# OP's record was its whole result (send, write, close_fd, fsync, nop) and
+# has arrived: nothing more to take.
+fn settle(op: Op):
+    {token: t, cap} = op
+    unit
+
+# OP's owner is gone before its result was taken: detach it. (The cleanup
+# of Op: it runs where an Op's lexical scope ends.)
+cleanup fn abandon(op: Op, context u: Ops):
+    {token: t, cap} = op
+    ci(u.lh).urn_detach(cll(t))
+    unit
+
+# Operations queued or in the kernel, detached ones included.
+fn inflight(context u: Ops) -> int:
+    ci(u.lh).urn_inflight()
+
+# --- Ops: awaiting forms (one operation at a time on REG)
+
+# What a wait that did not end with the operation's record answers.
+interrupted = -125
+
+# Receive at most CAP bytes from FD, waiting on REG.
+nomethod fn recv_wait(fd: int, cap: Capacity, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> Taken errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    op = recv(fd, cap, reg)
+    e = std::event_loop::wait(reg)
+    if e.reason != Wake::Event:
+        return Taken {result: interrupted, data: no_bytes()}
+    take(op)
+
+nomethod fn read_wait(fd: int, cap: Capacity, offset: int, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> Taken errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    op = read(fd, cap, offset, reg)
+    e = std::event_loop::wait(reg)
+    if e.reason != Wake::Event:
+        return Taken {result: interrupted, data: no_bytes()}
+    take(op)
+
+private nomethod fn settled(op: Op, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault:
+    e = std::event_loop::wait(reg)
+    if e.reason != Wake::Event:
+        return interrupted
+    settle(op)
+    e.a
+
+nomethod fn send_wait(fd: int, data: std::abi::bytes::Bytes, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    settled(send(fd, data, reg), reg)
+
+nomethod fn write_wait(fd: int, data: std::abi::bytes::Bytes, offset: int, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    settled(write(fd, data, offset, reg), reg)
+
+nomethod fn close_wait(fd: int, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    settled(close_fd(fd, reg), reg)
+
+nomethod fn fsync_wait(fd: int, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    settled(fsync(fd, reg), reg)
+
+nomethod fn accept_wait(fd: int, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    op = accept(fd, reg)
+    e = std::event_loop::wait(reg)
+    if e.reason != Wake::Event:
+        return interrupted
+    descriptor(op)
+
+nomethod fn open_wait(path: std::abi::bytes::Bytes, flags: int, mode: int, reg: std::event_loop::Reg, context u: Ops, ev: std::event_loop::Loop) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    op = openat(path, flags, mode, reg)
+    e = std::event_loop::wait(reg)
+    if e.reason != Wake::Event:
+        return interrupted
+    descriptor(op)
+
+# --- Ops: readiness, as the production driver's watches
+
+enum Interest:
+    Readable,
+    Writable,
+    Both,
+
+private fn interest_code(interest: Interest) -> int:
+    if interest == Interest::Readable:
+        1
+    elif interest == Interest::Writable:
+        2
+    else:
+        3
+
+# Watch FD for INTEREST: one record (Event.a the readiness bits, Event.b the
+# descriptor) per arming; armed now. Arming is an SQE, never a syscall.
+nomethod fn watch(fd: int, interest: Interest, reg: std::event_loop::Reg, context u: Ops) -> Watch errors std::event_loop::DriverFault:
+    t = ci(u.lh).urn_poll(ci(fd), ci(interest_code(interest)), slot_of(reg), gen_of(reg))
+    if t < 0:
+        fail std::event_loop::DriverFault {code: t}
+    Watch {token: t, reg: reg}
+
+fn rearm(w: Watch, context u: Ops) errors std::event_loop::DriverFault:
+    r = ci(u.lh).urn_poll_rearm(cll(w.token))
+    if r < 0:
+        fail std::event_loop::DriverFault {code: r}
+
+fn readable(w: Watch, context u: Ops, ev: std::event_loop::Loop) -> std::event_loop::Event errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    rearm(w)
+    std::event_loop::wait(w.reg)
+
+fn unwatch(w: Watch, context u: Ops) -> int:
+    ci(u.lh).urn_detach(cll(w.token))
+
+# --- Ops: endpoints and measurements
+
+# A cross-thread endpoint of CAPACITY records: its id, which a native
+# library posts to (urn_post), or a negated errno.
+fn endpoint(capacity: int, context u: Ops) -> int:
+    ci(u.lh).urn_endpoint_open(ci(capacity))
+
+fn wake(context u: Ops) -> int:
+    ci(u.lh).urn_wake()
+
+fn now_us(context u: Ops) -> int:
+    urn_now()
+
+fn cpu_us(context u: Ops) -> int:
+    urn_cpu_us()
+
+private nomethod fn st(i: int, context u: Ops) -> int:
+    ci(u.lh).urn_stat(ci(i))
+
+fn stats(context u: Ops) -> Stats:
+    Stats {
+        blocks: st(0), sleeps: st(1), poll_syscalls: st(2), polls_skipped: st(3),
+        enters: st(4), sqes: st(5), cqes: st(6), wakeups: st(7), eventfd_writes: st(8),
+        posts: st(9), refused_posts: st(10), records_taken: st(11), holds: st(12),
+        releases: st(13), sq_flushes: st(14), inflight_max: st(15), bytes_in: st(16),
+        bytes_out: st(17), detached: st(18), cancels: st(19), timeouts: st(20), dropped: st(21)
+    }
+
+# 0: the setup flags the kernel accepted; 1: its feature bits; 2, 3: the
+# queues' entries; 4: completions the kernel could not queue.
+fn info(i: int, context u: Ops) -> int:
+    ci(u.lh).urn_info(ci(i))

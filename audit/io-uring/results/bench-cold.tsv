@@ -1,0 +1,5 @@
+# Linux 6.18.44-fc-v880, 4 processors, 5 runs each (medians)
+cold	read	65536	1024	1	50778	49519	1025
+cold	uring	65536	1024	1	57419	55454	1024
+cold	uring	65536	1024	8	75129	63498	270
+cold	uring	65536	1024	32	72910	56641	89

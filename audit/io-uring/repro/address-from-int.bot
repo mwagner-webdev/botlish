@@ -1,0 +1,23 @@
+# address-from-int.bot -- why the ring cannot be mapped through the raw
+# syscall transport: mmap(2)'s result arrives there as an Int (a register's
+# contents), and no operation makes a pointer of an Int. A native view needs
+# a pointer.
+#
+# Rejected: CORE SEMANTIC BINARY-OPERAND (results/repro.txt).
+direct module
+
+import std::binary
+import std::binary::native
+import std::ffi::c
+
+layout Head:
+    size 4
+    align 4
+    field value: std::ffi::c::UInt at 0
+
+fn head(address: int) -> int errors NativeViewNull:
+    std::binary::native::view(Head, address).value
+
+head(4096):
+    on NativeViewNull:
+        0

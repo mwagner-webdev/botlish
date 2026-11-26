@@ -1,0 +1,231 @@
+== smoke 
+status 0
+nop result 0
+opened 1
+written 11
+fsync 0
+read 11
+text hello, ring
+close 0
+read closed -9
+enters 7 sqes 8
+cqes 7 sleeps 7
+inflight 0 leaked at close 0
+
+== echo 8 200 64 0
+status 0
+setup flags 12816 cq entries 512
+replies 1600 client errors 0
+echoes 1600 connections 8
+wall us 25934 loop cpu us 25421
+loop kernel us 15096
+syscalls 412 sqes 3225
+sleeps 412 polls 0
+polls skipped 0 sq flushes 0
+bytes in 102400 bytes out 102400
+turns 412 inflight max 8
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo 8 200 64 1
+status 0
+setup flags 12816 cq entries 512
+replies 1600 client errors 0
+echoes 1600 connections 8
+wall us 33483 loop cpu us 33021
+loop kernel us 16904
+syscalls 410 sqes 3225
+sleeps 11 polls 399
+polls skipped 0 sq flushes 0
+bytes in 102400 bytes out 102400
+turns 410 inflight max 14
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo 4 20 65536 0
+status 0
+setup flags 12816 cq entries 512
+replies 80 client errors 0
+echoes 80 connections 4
+wall us 6860 loop cpu us 6609
+loop kernel us 3686
+syscalls 50 sqes 173
+sleeps 50 polls 0
+polls skipped 0 sq flushes 0
+bytes in 5242880 bytes out 5242880
+turns 50 inflight max 4
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo 4 20 65536 1
+status 0
+setup flags 12816 cq entries 512
+replies 80 client errors 0
+echoes 81 connections 4
+wall us 6237 loop cpu us 5477
+loop kernel us 5477
+syscalls 54 sqes 175
+sleeps 45 polls 9
+polls skipped 0 sq flushes 0
+bytes in 5242880 bytes out 5242880
+turns 54 inflight max 7
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo 4 50 512 1  (BOTLISH_NATIVE_GC_STRESS 1)
+status 0
+setup flags 12816 cq entries 512
+replies 200 client errors 0
+echoes 200 connections 4
+wall us 9474 loop cpu us 9292
+loop kernel us 5046
+syscalls 106 sqes 413
+sleeps 22 polls 84
+polls skipped 0 sq flushes 0
+bytes in 102400 bytes out 102400
+turns 106 inflight max 6
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo 8 100 64 1  (BOTLISH_URING_SETUP coop)
+status 0
+setup flags 784 cq entries 512
+replies 800 client errors 0
+echoes 800 connections 8
+wall us 17357 loop cpu us 17167
+loop kernel us 9006
+syscalls 210 sqes 1625
+sleeps 5 polls 205
+polls skipped 0 sq flushes 0
+bytes in 51200 bytes out 51200
+turns 210 inflight max 10
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo 8 100 64 1  (BOTLISH_URING_SETUP plain)
+status 0
+setup flags 16 cq entries 512
+replies 800 client errors 0
+echoes 800 connections 8
+wall us 17977 loop cpu us 17358
+loop kernel us 17357
+syscalls 215 sqes 1625
+sleeps 11 polls 204
+polls skipped 0 sq flushes 0
+bytes in 51200 bytes out 51200
+turns 215 inflight max 14
+overflow 0 dropped 0
+inflight 0 leaked at close 0
+
+== echo-epoll 8 200 64
+status 0
+replies 1600 client errors 0
+echoes 1600 connections 8
+wall us 22024 loop cpu us 21570
+loop kernel us 17711
+syscalls 5085 waits 259
+reads 1608 writes 1600
+epoll_ctl 1618 eagain 0
+sleeps 259 polls 0
+turns 259 polls skipped 0
+
+== cancel 
+A token positive 1 inflight 1
+A inflight at scope end 1 detached 1
+A cancels queued 1
+A inflight a turn later 0 records for it 0
+A later recv 16
+A echoed 16
+A client verified 1 client errors 0
+B inflight while waiting 1
+B recv_wait after revoke -125
+B inflight after revoke 0
+B client verified 1 client errors 0
+C accept completed 1 token matches 1
+C descriptors while held 2 after scope end 1
+C stale records 0
+C client errors 1 descriptors after 0
+D inflight while waiting 1
+D tasks abandoned 1 detached by it 1
+D inflight after abandon 1 leaked at close 0
+dropped completions 0
+
+== cancel   (BOTLISH_NATIVE_GC_STRESS 1)
+A token positive 1 inflight 1
+A inflight at scope end 1 detached 1
+A cancels queued 1
+A inflight a turn later 0 records for it 0
+A later recv 16
+A echoed 16
+A client verified 1 client errors 0
+B inflight while waiting 1
+B recv_wait after revoke -125
+B inflight after revoke 0
+B client verified 1 client errors 0
+C accept completed 1 token matches 1
+C descriptors while held 2 after scope end 1
+C stale records 0
+C client errors 1 descriptors after 0
+D inflight while waiting 1
+D tasks abandoned 1 detached by it 1
+D inflight after abandon 1 leaked at close 0
+dropped completions 0
+
+== wake 
+received 300 out of order 0
+posts later than 5 ms 0 max latency us 182
+eventfd writes 300 wake completions 300
+refused posts 0 syscalls 300
+burst received 2000 burst syscalls 29
+burst eventfd writes 29 held 7
+idle turns 1 idle syscalls 1
+idle cpu us 89
+timer us 200 worst lateness us 33
+timer us 5000 worst lateness us 148
+watch readiness bits 1 is the listener 1
+watch echoes verified 3 client errors 0
+watch armings 5 syscalls in all 10
+inflight 0 leaked at close 0
+
+== files 256 65536 1 256
+file descriptor ok 1 blocks 256
+bytes 16777216 sum ok 1
+wall us 11071 loop cpu us 11067
+syscalls 256 reads 256
+turns 256 inflight max 1
+inflight 0 leaked at close 0
+
+== files 256 65536 8 32
+file descriptor ok 1 blocks 256
+bytes 16777216 sum ok 1
+wall us 12358 loop cpu us 12100
+syscalls 32 reads 256
+turns 32 inflight max 8
+inflight 0 leaked at close 0
+
+== files 4096 4096 4 1024
+file descriptor ok 1 blocks 4096
+bytes 16777216 sum ok 1
+wall us 18327 loop cpu us 18325
+syscalls 1024 reads 4096
+turns 1024 inflight max 4
+inflight 0 leaked at close 0
+
+== files-sync 256 65536
+bytes 16777216 sum ok 1
+wall us 10059 loop cpu us 10056
+syscalls 257 reads 256
+
+== sync 256
+fsync result 0 fsync us 266366
+megabytes 256 heartbeats during fsync 250
+longest heartbeat gap us 1806
+inflight 0 leaked at close 0
+
+== nops 5000 1
+nops 5000 cpu us 10565
+nop syscalls 5000 nop turns 5000
+yields 5000 yield cpu us 2940
+yield syscalls 0 yield turns 5000
+inflight 0 leaked at close 0
+

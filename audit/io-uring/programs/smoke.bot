@@ -1,0 +1,58 @@
+# smoke.bot -- the ring's round trip and a file's life through completion
+# operations only: nop, openat, write, fsync, read, close.
+import std::abi::bytes
+import std::event_loop
+import std::str
+import ulog
+import uring
+import type std::event_loop::Delivery
+
+fn text_bytes(text: str) -> std::abi::bytes::Bytes:
+    std::abi::bytes::from_list(std::str::encode_utf8(text))
+
+fn task(context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    reg = std::event_loop::source(Delivery::Reliable, 8, :keep_alive)
+    op = uring::nop(reg)
+    e = std::event_loop::wait(reg)
+    uring::settle(op)
+    ulog::say("nop result ", e.a)
+    # O_RDWR | O_CREAT | O_TRUNC, mode 0644.
+    fd = uring::open_wait(text_bytes("uring-smoke.tmp"), 578, 420, reg)
+    ulog::say("opened ", ulog::bit(fd >= 0))
+    ulog::say("written ", uring::write_wait(fd, text_bytes("hello, ring"), 0, reg))
+    ulog::say("fsync ", uring::fsync_wait(fd, reg))
+    t = uring::read_wait(fd, uring::capacity(64), 0, reg)
+    ulog::say("read ", t.result)
+    text = std::abi::bytes::decode_utf8(t.data):
+        on InvalidUtf8:
+            "(not text)"
+    std::event_loop::log("text ".concat(text))
+    ulog::say("close ", uring::close_wait(fd, reg))
+    ulog::say("read closed ", uring::read_wait(fd, uring::capacity(64), 0, reg).result)
+    std::event_loop::revoke(reg)
+    0
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered:
+    ulog::say("status ", uring::status())
+    if uring::status() != 0:
+        # No ring: io_uring is absent or refused to this process.
+        return std::event_loop::trace()
+    coroutine {step, first} = task()
+    std::event_loop::adopt(step, first)
+    std::event_loop::run()
+    s = uring::stats()
+    ulog::say2("enters ", s.enters, " sqes ", s.sqes)
+    ulog::say2("cqes ", s.cqes, " sleeps ", s.sleeps)
+    ulog::say2("inflight ", uring::inflight(), " leaked at close ", uring::close())
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]

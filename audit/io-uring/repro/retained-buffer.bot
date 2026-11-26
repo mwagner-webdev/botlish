@@ -1,0 +1,17 @@
+# retained-buffer.bot -- what io_uring would need and Botlish refuses: a C
+# function that KEEPS the address of Botlish byte storage after it returns
+# (as the kernel keeps an operation's buffer until its completion). Byte
+# storage is exposed only to a parameter whose contract says the address
+# does not outlive the call (`read noescape`, `write noescape`); this
+# parameter has no such contract.
+#
+# Rejected: CORE SEMANTIC FOREIGN-BORROW (results/repro.txt).
+direct module
+
+import std::abi::bytes
+import std::ffi::c
+import std::str
+
+extern c fn submit_later(data: std::ffi::c::Ptr[std::ffi::c::Void], n: std::ffi::c::ULong) -> std::ffi::c::Int
+
+submit_later(std::abi::bytes::from_list(std::str::encode_utf8("abc")), 3)

@@ -1,0 +1,144 @@
+# cancel.bot -- what happens to an operation nobody takes (audit/io-uring).
+# The kernel holds an operation's buffer until the operation completes, so
+# an abandoned operation is the hazard of completion I/O: here the buffer is
+# the adapter's and the operation an Op, a resource whose cleanup detaches
+# it. Four ways to abandon one:
+#
+#   A  its owner's scope ends while it is in flight (a timeout)
+#   B  its registration is revoked while its task waits
+#   C  it completes and its owner never takes the result (an accepted
+#      descriptor, which must not leak)
+#   D  its task is abandoned by the loop (std::event_loop::abandon)
+import fxn
+import std::abi::bytes
+import std::event_loop
+import tally
+import ulog
+import uring
+import type std::event_loop::Delivery
+import type std::event_loop::Wake
+
+# A: start a recv on a connection that stays silent, give up after 20 ms.
+# The Op's scope ends with this function: it is detached there.
+nomethod fn impatient(fd: int, reg: std::event_loop::Reg, context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    {op, token} = uring::tagged(uring::recv(fd, uring::capacity(64), reg))
+    ulog::say2("A token positive ", ulog::bit(token > 0), " inflight ", uring::inflight())
+    std::event_loop::sleep(20000)
+    uring::inflight()
+
+# B: wait for a recv that never completes; the registration is revoked.
+nomethod fn patient(fd: int, reg: std::event_loop::Reg, context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    got = uring::recv_wait(fd, uring::capacity(64), reg)
+    ulog::say("B recv_wait after revoke ", got.result)
+    0
+
+# C: an accept that completes; the result is never taken.
+nomethod fn careless(lfd: int, reg: std::event_loop::Reg, context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    {op, token} = uring::tagged(uring::accept(lfd, reg))
+    e = std::event_loop::wait(reg)
+    ulog::say2("C accept completed ", ulog::bit(e.a >= 0), " token matches ", ulog::bit(e.b == token))
+    fxn::open_fds()
+
+# D: wait forever; the loop abandons this task.
+nomethod fn doomed(fd: int, context ev: std::event_loop::Loop, u: uring::Ops) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    got = uring::recv_wait(fd, uring::capacity(64), reg)
+    ulog::say("D unexpectedly completed ", got.result)
+    0
+
+fn scenario(lfd: int, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    port = fxn::port(lfd)
+
+    # A. The client is silent for 150 ms, then sends 16 bytes and expects
+    # them back.
+    fxn::clients(port, 1, 1, 16, 1, 150)
+    fd = uring::accept_wait(lfd, reg)
+    before = uring::stats()
+    during = impatient(fd, reg)
+    after = uring::stats()
+    ulog::say2("A inflight at scope end ", during, " detached ", after.detached - before.detached)
+    ulog::say("A cancels queued ", after.cancels - before.cancels)
+    std::event_loop::sleep(1000)
+    ulog::say2("A inflight a turn later ", uring::inflight(), " records for it ", std::event_loop::pending(reg))
+    # The bytes the client sends later belong to the next recv, whole.
+    got = uring::recv_wait(fd, uring::capacity(64), reg)
+    ulog::say("A later recv ", got.result)
+    ulog::say("A echoed ", uring::send_wait(fd, got.data, reg))
+    uring::close_wait(fd, reg)
+    fxn::join()
+    ulog::say2("A client verified ", fxn::replies(), " client errors ", fxn::failures())
+    fxn::reset()
+
+    # B.
+    fxn::clients(port, 1, 1, 16, 1, 150)
+    fd2 = uring::accept_wait(lfd, reg)
+    waiting = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    coroutine {step, first} = patient(fd2, waiting)
+    std::event_loop::adopt(step, first)
+    std::event_loop::sleep(5000)
+    ulog::say("B inflight while waiting ", uring::inflight())
+    std::event_loop::revoke(waiting)
+    std::event_loop::sleep(1000)
+    ulog::say("B inflight after revoke ", uring::inflight())
+    got2 = uring::recv_wait(fd2, uring::capacity(64), reg)
+    uring::send_wait(fd2, got2.data, reg)
+    uring::close_wait(fd2, reg)
+    fxn::join()
+    ulog::say2("B client verified ", fxn::replies(), " client errors ", fxn::failures())
+    fxn::reset()
+
+    # C. The client connects and waits; the server accepts and forgets.
+    fds = fxn::open_fds()
+    fxn::clients(port, 1, 1, 16, 1, 60)
+    held = careless(lfd, reg)
+    std::event_loop::sleep(1000)
+    ulog::say2("C descriptors while held ", held - fds, " after scope end ", fxn::open_fds() - fds)
+    ulog::say("C stale records ", std::event_loop::pending(reg))
+    fxn::join()
+    # Held: the client's descriptor and the accepted one. After the scope's
+    # end the detach has closed the accepted one; the client, whose echo
+    # never comes, fails and closes its own.
+    ulog::say2("C client errors ", fxn::failures(), " descriptors after ", fxn::open_fds() - fds)
+    fxn::reset()
+
+    # D.
+    fxn::clients(port, 1, 1, 16, 1, 400)
+    fd4 = uring::accept_wait(lfd, reg)
+    coroutine {step: s4, first: f4} = doomed(fd4)
+    std::event_loop::adopt(s4, f4)
+    std::event_loop::sleep(5000)
+    ulog::say("D inflight while waiting ", uring::inflight())
+    # The connection outlives its abandoned task: the program closes it.
+    tally::add(0, fd4)
+    std::event_loop::revoke(reg)
+    std::event_loop::stop()
+    fd4
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops, t: tally::Tally) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered:
+    lfd = fxn::listen(false)
+    coroutine {step, first} = scenario(lfd)
+    std::event_loop::adopt(step, first)
+    std::event_loop::run()
+    before = uring::stats()
+    abandoned = std::event_loop::abandon()
+    after = uring::stats()
+    ulog::say2("D tasks abandoned ", abandoned, " detached by it ", after.detached - before.detached)
+    ulog::say2("D inflight after abandon ", uring::inflight(), " leaked at close ", uring::close())
+    fxn::close(tally::get(0))
+    fxn::close(lfd)
+    fxn::join()
+    ulog::say("dropped completions ", after.dropped)
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+with context tally::create()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]

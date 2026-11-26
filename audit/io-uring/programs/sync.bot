@@ -1,0 +1,80 @@
+# sync.bot -- what a completion operation is for (audit/io-uring): the loop
+# stays live while a slow file operation is in flight. A writer task writes
+# MEGABYTES megabytes to a file through the ring and fsyncs it -- an
+# operation readiness cannot express: a regular file is always "ready", and
+# fsync(2) blocks its caller for as long as the storage takes. Beside it a
+# heartbeat task sleeps 1 ms at a time and records the longest gap between
+# two of its turns while the fsync is in flight.
+#
+#   sync.bot MEGABYTES
+import fxn
+import params
+import std::abi
+import std::abi::bytes
+import std::event_loop
+import std::str
+import tally
+import ulog
+import uring
+import type std::event_loop::Delivery
+
+c_syncing = 0
+c_ticks = 1
+c_gap = 2
+c_done = 3
+
+fn heartbeat(context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault:
+    loop:
+        if tally::get(c_done) == 1:
+            break
+        start = uring::now_us()
+        std::event_loop::sleep(1000)
+        gap = uring::now_us() - start
+        if tally::get(c_syncing) == 1:
+            tally::add(c_ticks, 1)
+            if gap > tally::get(c_gap):
+                tally::add(c_gap, gap - tally::get(c_gap))
+    0
+
+nomethod fn writer(megabytes: int, context ev: std::event_loop::Loop, u: uring::Ops, t: tally::Tally) -> int errors std::event_loop::SchedulerFault, std::event_loop::DriverFault:
+    reg = std::event_loop::source(Delivery::Reliable, 4, :keep_alive)
+    # O_WRONLY | O_CREAT | O_TRUNC, mode 0644; the fixture's file name 1.
+    fd = uring::open_wait(std::abi::bytes::from_list(std::str::encode_utf8("uring-bench-1.tmp")), 577, 420, reg)
+    block = std::abi::bytes::freeze(std::abi::bytes::zeroed(std::abi::Usize {value: 1048576}))
+    loop i from 0 to megabytes:
+        uring::write_wait(fd, block, i * 1048576, reg)
+    tally::add(c_syncing, 1)
+    start = uring::now_us()
+    synced = uring::fsync_wait(fd, reg)
+    took = uring::now_us() - start
+    tally::add(c_syncing, -1)
+    ulog::say2("fsync result ", synced, " fsync us ", took)
+    uring::close_wait(fd, reg)
+    tally::add(c_done, 1)
+    std::event_loop::revoke(reg)
+    megabytes
+
+fn main(context ev: std::event_loop::Loop, d: uring::Uring, u: uring::Ops, t: tally::Tally) -> List[str] errors std::event_loop::SchedulerFault, std::event_loop::DriverFault, std::event_loop::LoopReentered:
+    megabytes = params::arg(1, 64)
+    coroutine {step, first} = heartbeat()
+    std::event_loop::adopt(step, first)
+    coroutine {step: ws, first: wf} = writer(megabytes)
+    std::event_loop::adopt(ws, wf)
+    std::event_loop::run()
+    ulog::say2("megabytes ", megabytes, " heartbeats during fsync ", tally::get(c_ticks))
+    ulog::say("longest heartbeat gap us ", tally::get(c_gap))
+    fxn::unlink(1)
+    ulog::say2("inflight ", uring::inflight(), " leaked at close ", uring::close())
+    std::event_loop::trace()
+
+with context std::event_loop::create(64)
+with context uring::create()
+with context uring::ops()
+with context tally::create()
+main():
+    on std::event_loop::SchedulerFault:
+        ["SchedulerFault"]
+    on std::event_loop::DriverFault:
+        ["DriverFault"]
+    on std::event_loop::LoopReentered:
+        ["LoopReentered"]

@@ -1,0 +1,118 @@
+# fxn.bot -- the binding of the census's native fixtures (fixture/fxn.c,
+# fxp.c): listening sockets, client threads, producer threads, measurements.
+import std::abi::bytes
+import std::ffi::c
+
+extern c library "fxn" static at "native/libfxn.a"
+
+extern c fn fxn_listen(nonblock: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_port(fd: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_accept_nb(lfd: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_nodelay(fd: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_close(fd: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_clients(port: std::ffi::c::Int, count: std::ffi::c::Int, messages: std::ffi::c::Int, size: std::ffi::c::Int, mode: std::ffi::c::Int, delay_ms: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_join() -> std::ffi::c::Int
+extern c fn fxn_replies() -> std::ffi::c::LongLong
+extern c fn fxn_errors() -> std::ffi::c::LongLong
+extern c fn fxn_reset() -> std::ffi::c::Int
+extern c fn fxn_thread_cpu_us() -> std::ffi::c::LongLong
+extern c fn fxn_now_us() -> std::ffi::c::LongLong
+extern c fn fxn_thread_sys_us() -> std::ffi::c::LongLong
+extern c fn fxn_file(name_id: std::ffi::c::Int, size: std::ffi::c::LongLong) -> std::ffi::c::Int
+extern c fn fxn_unlink(name_id: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_evict(fd: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxn_sum(data: std::ffi::c::Ptr[std::ffi::c::Void] read noescape, len: std::ffi::c::ULong) -> std::ffi::c::LongLong
+extern c fn fxn_file_sum(size: std::ffi::c::LongLong) -> std::ffi::c::LongLong
+extern c fn fxn_open_fds() -> std::ffi::c::Int
+extern c fn fxp_producer(lp: std::ffi::c::Int, endpoint: std::ffi::c::Int, slot: std::ffi::c::Int, gen: std::ffi::c::Int, count: std::ffi::c::Int, interval_us: std::ffi::c::Int) -> std::ffi::c::Int
+extern c fn fxp_join() -> std::ffi::c::LongLong
+
+fn ci(x: int) -> std::ffi::c::Int:
+    if x < -2147483648:
+        -2147483648
+    elif x > 2147483647:
+        2147483647
+    else:
+        x
+
+fn cll(x: int) -> std::ffi::c::LongLong:
+    if x < -9223372036854775808:
+        -9223372036854775808
+    elif x > 9223372036854775807:
+        9223372036854775807
+    else:
+        x
+
+private fn flag(b: bool) -> int:
+    if b:
+        1
+    else:
+        0
+
+fn listen(nonblock: bool) -> int:
+    fxn_listen(ci(flag(nonblock)))
+
+fn port(fd: int) -> int:
+    fxn_port(ci(fd))
+
+fn accept_nb(lfd: int) -> int:
+    fxn_accept_nb(ci(lfd))
+
+fn nodelay(fd: int) -> int:
+    fxn_nodelay(ci(fd))
+
+fn close(fd: int) -> int:
+    fxn_close(ci(fd))
+
+# COUNT clients of PORT, each exchanging MESSAGES messages of SIZE bytes.
+# MODE 0: ping-pong; 1: silent for DELAY_MS, then one message; 2: every
+# message at once, then every echo.
+nomethod fn clients(port: int, count: int, messages: int, size: int, mode: int, delay_ms: int) -> int:
+    ci(port).fxn_clients(ci(count), ci(messages), ci(size), ci(mode), ci(delay_ms))
+
+fn join() -> int:
+    fxn_join()
+
+fn replies() -> int:
+    fxn_replies()
+
+fn failures() -> int:
+    fxn_errors()
+
+fn reset() -> int:
+    fxn_reset()
+
+fn thread_cpu_us() -> int:
+    fxn_thread_cpu_us()
+
+fn now_us() -> int:
+    fxn_now_us()
+
+# The calling thread's CPU time spent in the kernel.
+fn thread_sys_us() -> int:
+    fxn_thread_sys_us()
+
+nomethod fn file(name_id: int, size: int) -> int:
+    ci(name_id).fxn_file(cll(size))
+
+fn unlink(name_id: int) -> int:
+    fxn_unlink(ci(name_id))
+
+# Evict FD's file from the page cache: its next reads go to the storage.
+fn evict(fd: int) -> int:
+    fxn_evict(ci(fd))
+
+fn sum(data: std::abi::bytes::Bytes) -> int:
+    data.fxn_sum(std::abi::bytes::length(data).value)
+
+fn file_sum(size: int) -> int:
+    fxn_file_sum(cll(size))
+
+nomethod fn producer(lp: int, endpoint: int, slot: int, gen: int, count: int, interval_us: int) -> int:
+    ci(lp).fxp_producer(ci(endpoint), ci(slot), ci(gen), ci(count), ci(interval_us))
+
+fn producers_join() -> int:
+    fxp_join()
+
+fn open_fds() -> int:
+    fxn_open_fds()

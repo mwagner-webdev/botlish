@@ -1,0 +1,6 @@
+ok    pure-file-life
+ok    pure-text
+ok    pure-one-syscall-an-operation
+ok    pure-no-file-left
+ok    pure-gc-stress
+20000 no-op operations, 8345 us of CPU: 0.42 us an operation (queue, io_uring_enter, read the completion)

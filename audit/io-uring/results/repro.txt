@@ -1,0 +1,4 @@
+== retained-buffer.bot (check)
+   error: audit/io-uring/repro/retained-buffer.bot:17:14: argument 1 of submit_later: byte storage (std::abi::bytes::Bytes) is exposed to C only for a call that cannot keep the pointer, but parameter "data" may retain it (escape unknown, which is treated as retaining): a pointer C keeps after the call needs storage that outlives the call, which nothing provides yet, and only a contract that says noescape -- never a const, a name or a guess -- admits temporary exposure (CORE SEMANTIC FOREIGN-BORROW)
+== address-from-int.bot (check)
+   error: audit/io-uring/repro/address-from-int.bot:19:37: std::binary::native::view reads the live native memory a C data pointer addresses (a std::ffi::c::Ptr[T], which only foreign code hands out); this argument's type here is int (CORE SEMANTIC BINARY-OPERAND)
